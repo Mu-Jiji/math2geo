@@ -1,6 +1,6 @@
 # math2geo：拍一道题，AI 读懂，画出 GeoGebra 图形
 
-**版本：261109_beta**
+**版本：270101_beta**
 
 题目拍下来，交给模型读懂；坐标由本地程序算准，再输出成能直接打开的 GeoGebra 页面。
 
@@ -231,7 +231,8 @@ math2geo/
 ├─ tools/                 依赖检查、动画生成、GeoGebra 验证、离线脚本
 ├─ packaging/             PyInstaller 配置
 ├─ build_exe.bat          Windows 打包脚本
-├─ VERSION                当前版本号
+├─ VERSION                当前版本号与仓库链接
+├─ WHAT'SNEW              更新说明（检查更新时从仓库拉取）
 └─ requirements.txt
 ```
 

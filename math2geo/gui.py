@@ -10,12 +10,15 @@ import glob
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import ctypes
 from ctypes import wintypes
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime
 
 from PySide6.QtCore import (
@@ -94,9 +97,85 @@ from PySide6.QtWidgets import (
 )
 
 from . import __version__, pipeline
+from .validate import PlanValidationError
 
 REPO_URL = "https://github.com/Mu-Jiji/math2geo"
+RELEASES_URL = REPO_URL + "/releases/latest"
+UPDATE_FILE = "WHAT'SNEW"
+UPDATE_MIRRORS = (
+    "https://raw.githubusercontent.com/Mu-Jiji/math2geo/main",
+    "https://cdn.jsdelivr.net/gh/Mu-Jiji/math2geo@main",
+    "https://ghfast.top/https://raw.githubusercontent.com/Mu-Jiji/math2geo/main",
+)
 ENABLE_FREE_API = False
+
+
+def compare_versions(a: str, b: str) -> int:
+    """宽松比较版本号：261109_beta、2026.12.31、v2.0.0 都能比。"""
+    def parts(value):
+        out = []
+        for seg in re.findall(r"\d+|[A-Za-z]+", str(value or "")):
+            out.append((0, int(seg)) if seg.isdigit() else (1, seg.lower()))
+        return out
+
+    pa, pb = parts(a), parts(b)
+    size = max(len(pa), len(pb))
+    for i in range(size):
+        x = pa[i] if i < len(pa) else (0, 0)
+        y = pb[i] if i < len(pb) else (0, 0)
+        if x == y:
+            continue
+        if x[0] != y[0]:
+            return 1 if x[0] > y[0] else -1
+        return 1 if x[1] > y[1] else -1
+    return 0
+
+
+def _http_get_text(url: str, timeout: float = 8.0) -> str:
+    request = urllib.request.Request(url, headers={"User-Agent": "Math2Geo/" + str(__version__)})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read().decode("utf-8", "replace")
+
+
+def fetch_update_info(fetch=None, bases=None, timeout: float = 8.0) -> dict:
+    """拉取远端 VERSION 与 WHAT'SNEW；fetch 参数可注入，方便测试。"""
+    fetch = fetch or (lambda url: _http_get_text(url, timeout))
+    bases = tuple(bases or UPDATE_MIRRORS)
+    last_error = None
+    for base in bases:
+        base = base.rstrip("/")
+        try:
+            version_raw = fetch(base + "/VERSION")
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            continue
+        lines = str(version_raw or "").strip().splitlines()
+        version = lines[0].strip() if lines else ""
+        if not version:
+            last_error = ValueError("远端 VERSION 为空")
+            continue
+        whatsnew = ""
+        try:
+            whatsnew = fetch(base + "/" + urllib.parse.quote(UPDATE_FILE))
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+        return {"version": version, "whatsnew": str(whatsnew or ""), "source": base}
+
+    try:
+        data = json.loads(fetch("https://api.github.com/repos/Mu-Jiji/math2geo/releases/latest"))
+        tag = str(data.get("tag_name") or "").strip().lstrip("vV")
+        if tag:
+            return {
+                "version": tag,
+                "whatsnew": str(data.get("body") or ""),
+                "source": "release",
+                "release_url": str(data.get("html_url") or ""),
+            }
+    except Exception as exc:  # noqa: BLE001
+        last_error = exc
+
+    raise RuntimeError("无法获取更新信息：" + (str(last_error) if last_error else "未知错误"))
+
 
 PROVIDERS = [
     # 名称, Base URL, 默认模型, 开放平台地址
@@ -457,6 +536,87 @@ class ModeSwitch(QFrame):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+
+class TextResizeGrip(QWidget):
+    """文本输入框右下角的拖拽手柄：上下拖动调整输入框高度。"""
+
+    def __init__(self, target, parent=None, min_height: int = 68, max_height: int = 320):
+        super().__init__(parent)
+        self._target = target
+        self._min_height = min_height
+        self._max_height = max_height
+        self._dragging = False
+        self._start_y = 0
+        self._start_h = min_height
+        self.setFixedSize(18, 18)
+        self.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        self.setToolTip("拖动调整高度")
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor("#9DBFAE"))
+        pen.setWidthF(1.4)
+        painter.setPen(pen)
+        w, h = self.width(), self.height()
+        for offset in (4, 8, 12):
+            painter.drawLine(w - offset, h - 3, w - 3, h - offset)
+        painter.end()
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = True
+            self._start_y = int(event.globalPosition().y())
+            self._start_h = self._target.height()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._dragging:
+            delta = int(event.globalPosition().y()) - self._start_y
+            height = max(self._min_height, min(self._max_height, self._start_h + delta))
+            if height != self._target.height():
+                self._target.setFixedHeight(height)
+                self._target.height_changed.emit(height)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+
+class ResizableTextEdit(QPlainTextEdit):
+    """右下角带拖拽手柄的题目文字输入框。"""
+
+    height_changed = Signal(int)
+
+    def __init__(self, parent=None, min_height: int = 68, max_height: int = 320, fixed_init: bool = True):
+        super().__init__(parent)
+        self.resize_grip = TextResizeGrip(self, self, min_height=min_height, max_height=max_height)
+        if fixed_init:
+            self.setFixedHeight(min_height)
+        else:
+            self.setMinimumHeight(min_height)
+        self._place_grip()
+
+    def _place_grip(self) -> None:
+        self.resize_grip.move(
+            self.width() - self.resize_grip.width() - 4,
+            self.height() - self.resize_grip.height() - 4,
+        )
+        self.resize_grip.raise_()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._place_grip()
 
 
 class ColorPicker(QPushButton):
@@ -1231,7 +1391,7 @@ def _arrow_icon() -> str:
     return path
 
 class Toast(QWidget):
-    """右上角完成提示：从右向左滑入，底部倒计时条，结束后向上隐退。"""
+    """左上角提示：从左向右滑入，底部倒计时条，结束后淡出。"""
 
     def __init__(self, parent: QWidget):
         super().__init__(parent)
@@ -1272,10 +1432,8 @@ class Toast(QWidget):
         self.setGraphicsEffect(None)
         self.title.setText(title)
         self.body.setText(body)
-        parent = self.parentWidget()
-        w = parent.width()
-        start = QPoint(w + 10, 70)
-        end = QPoint(w - self.width() - 22, 70)
+        start = QPoint(-self.width() - 10, 24)
+        end = QPoint(22, 24)
         self.move(start)
         self.show()
         self.raise_()
@@ -1429,6 +1587,18 @@ class ConnectionTester(QThread):
             self.done.emit(False, 0, f"{type(exc).__name__}: {exc}")
 
 
+class UpdateCheckWorker(QThread):
+    done = Signal(dict)
+    failed = Signal(str)
+
+    def run(self) -> None:
+        try:
+            info = fetch_update_info()
+            self.done.emit(info)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+
+
 class Worker(QThread):
     log = Signal(str)
     done = Signal(dict)
@@ -1498,6 +1668,7 @@ class MainWindow(QWidget):
         self._resize_global = None
         self.worker: Worker | None = None
         self.current_file = ""
+        self._setting_problem_text = False
         self.tasks: list[dict] = []
 
         icon_path = os.path.join(os.path.dirname(__file__), "..", "assets", "icon.png")
@@ -1524,27 +1695,37 @@ class MainWindow(QWidget):
         body.setSpacing(12)
         shell_lay.addLayout(body, 1)
 
-        top_row = QHBoxLayout()
+        top_wrap = QWidget()
+        top_wrap.setFixedHeight(72)
+        top_row = QHBoxLayout(top_wrap)
         top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
         top_row.addStretch(1)
-        right_col = QVBoxLayout()
-        right_col.setSpacing(8)
         self.help_btn = QPushButton("?  帮助文档")
         self.help_btn.setObjectName("Ghost")
         self.help_btn.setFixedHeight(32)
         self.help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.help_btn.setToolTip("打开帮助文档（F1）")
         self.help_btn.clicked.connect(self._show_help)
-        right_col.addWidget(self.help_btn)
+        top_row.addWidget(self.help_btn)
         self.repo_btn = QPushButton("前往仓库")
         self.repo_btn.setObjectName("Ghost")
         self.repo_btn.setFixedHeight(32)
         self.repo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.repo_btn.setToolTip("前往 GitHub 仓库")
         self.repo_btn.clicked.connect(self._open_repo)
-        right_col.addWidget(self.repo_btn)
-        top_row.addLayout(right_col)
-        body.addLayout(top_row)
+        top_row.addWidget(self.repo_btn)
+        self.check_btn = QPushButton("检查更新")
+        self.check_btn.setObjectName("Ghost")
+        self.check_btn.setFixedHeight(32)
+        self.check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_btn.setToolTip("检查是否有新版本")
+        self.check_btn.clicked.connect(self._check_updates)
+        top_row.addWidget(self.check_btn)
+        for _btn in (self.help_btn, self.repo_btn, self.check_btn):
+            _btn.setFixedWidth(112)
+        top_row.setAlignment(Qt.AlignmentFlag.AlignTop)
+        body.addWidget(top_wrap)
 
         welcome = QLabel()
         welcome.setAlignment(Qt.AlignmentFlag.AlignHCenter)
@@ -1574,7 +1755,7 @@ class MainWindow(QWidget):
         body.addLayout(self._tabs())
 
         self.stack = QStackedWidget()
-        self.stack.addWidget(self._page_draw())
+        self.stack.addWidget(self._scroll_page(self._page_draw(), flat_cards=False, framed=False))
         self.stack.addWidget(self._scroll_page(self._page_model()))
         self.stack.addWidget(self._scroll_page(self._page_problem()))
         self.stack.addWidget(self._scroll_page(self._page_draw_settings()))
@@ -1606,7 +1787,7 @@ class MainWindow(QWidget):
         QLabel#Section {{ color: {VERSE['ink']}; font-size: 15px; font-weight: 700; }}
         QFrame#Card {{ background: #FFFFFF; border: 1px solid {VERSE['border']}; border-radius: 14px; }}
         QFrame#Sheet {{ background: #FFFFFF; border: 1px solid {VERSE['border']}; border-radius: 16px; }}
-        QFrame#Sheet QFrame#Card {{ background: transparent; border: none; }}
+        QFrame#Sheet[flatCards="true"] QFrame#Card {{ background: transparent; border: none; }}
         QFrame#Header {{ background: #F3F3F3; border-bottom: 1px solid #E5E5E5; }}
         QPushButton#Tab {{ background: #FFFFFF; border: 1px solid {VERSE['border']}; border-radius: 12px;
                            padding: 8px 20px; color: #33503F; font-size: 12px; }}
@@ -1646,6 +1827,9 @@ class MainWindow(QWidget):
         QSpinBox::down-button, QDoubleSpinBox::down-button {{
             subcontrol-origin: border; subcontrol-position: bottom right; width: 18px; border: none; }}
         QScrollArea {{ border: none; background: transparent; }}
+        QWidget#ScrollViewport {{ background: transparent; }}
+        QWidget#ScrollHolder {{ background: transparent; }}
+        QWidget#TaskHolder {{ background: transparent; }}
         QScrollBar:vertical {{ width: 6px; background: transparent; }}
         QScrollBar::handle:vertical {{ background: #CFE3D6; border-radius: 4px; min-height: 30px; }}
         QSplitter::handle {{ background: transparent; }}
@@ -1752,6 +1936,77 @@ class MainWindow(QWidget):
             label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         if box.exec() == QMessageBox.StandardButton.Yes:
             QDesktopServices.openUrl(QUrl(REPO_URL))
+
+    def _check_updates(self) -> None:
+        worker = getattr(self, "_update_worker", None)
+        if worker is not None and worker.isRunning():
+            return
+        self.check_btn.setEnabled(False)
+        self.check_btn.setText("检查中…")
+        self.log("正在检查更新…")
+        worker = UpdateCheckWorker()
+        worker.done.connect(self._on_update_checked)
+        worker.failed.connect(self._on_update_failed)
+        worker.finished.connect(self._restore_check_btn)
+        self._update_worker = worker
+        worker.start()
+
+    def _restore_check_btn(self) -> None:
+        if hasattr(self, "check_btn"):
+            self.check_btn.setEnabled(True)
+            self.check_btn.setText("检查更新")
+
+    def _on_update_checked(self, info: dict) -> None:
+        self._restore_check_btn()
+        remote = str(info.get("version") or "")
+        self.log(f"检查更新：当前 {__version__}，远端 {remote or '未知'}")
+        if not remote or compare_versions(remote, __version__) <= 0:
+            self.toast.show_message("已是最新版本", f"当前版本 {__version__}", 3.0)
+            return
+        self._show_update_dialog(info)
+
+    def _on_update_failed(self, message: str) -> None:
+        self._restore_check_btn()
+        self.log("检查更新失败：" + message)
+        self.toast.show_message("检查更新失败", message[:80], 4.5)
+
+    def _show_update_dialog(self, info: dict) -> None:
+        remote = str(info.get("version") or "?")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("发现新版本")
+        dialog.resize(660, 540)
+        lay = QVBoxLayout(dialog)
+        head = QLabel(f"发现新版本：{remote}")
+        head.setStyleSheet("font-size:16px; font-weight:700; color:#123B2C;")
+        lay.addWidget(head)
+        sub = QLabel(f"当前版本：{__version__}　→　最新版本：{remote}")
+        sub.setObjectName("Hint")
+        lay.addWidget(sub)
+
+        note = QPlainTextEdit()
+        note.setReadOnly(True)
+        note.setPlainText(str(info.get("whatsnew") or "（没有获取到更新说明）"))
+        lay.addWidget(note, 1)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        close_btn = QPushButton("暂不更新")
+        close_btn.setObjectName("Ghost")
+        close_btn.clicked.connect(dialog.reject)
+        row.addWidget(close_btn)
+        release_url = str(info.get("release_url") or RELEASES_URL)
+        release_btn = QPushButton("前往 Release 页面")
+        release_btn.setObjectName("Primary")
+        release_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        def open_release() -> None:
+            QDesktopServices.openUrl(QUrl(release_url))
+            dialog.accept()
+
+        release_btn.clicked.connect(open_release)
+        row.addWidget(release_btn)
+        lay.addLayout(row)
+        dialog.exec()
 
     def _show_help(self) -> None:
         dialog = HelpDialog(self)
@@ -1976,11 +2231,20 @@ class MainWindow(QWidget):
     def _update_welcome(self) -> None:
         if not hasattr(self, "welcome"):
             return
-        target = int(max(78, min(150, self.width() * 0.105)))
-        max_w = max(320, self.width() - 120)
+        target = int(
+            max(
+                54,
+                min(
+                    150,
+                    self.width() * 0.105,
+                    self.height() * 0.14,
+                ),
+            )
+        )
+        max_w = max(280, self.width() - 100)
         if target * self._title_ratio > max_w:
-            target = max(64, int(max_w / max(0.01, self._title_ratio)))
-        self.welcome.setVisible(self.height() >= 720)
+            target = max(54, int(max_w / max(0.01, self._title_ratio)))
+        self.welcome.setVisible(True)
         target_w = int(target * self._title_ratio)
         if self.title_movie is not None and not self._title_done:
             self.title_movie.setScaledSize(QSize(target_w, target))
@@ -2178,6 +2442,9 @@ class MainWindow(QWidget):
         for i, btn in enumerate(self.tab_group):
             btn.setChecked(i == idx)
         self.stack.setCurrentIndex(idx)
+        scroll = getattr(self.stack.currentWidget(), "_scroll_area", None)
+        if scroll is not None:
+            scroll.verticalScrollBar().setValue(0)
         self._fade_in(self.stack.currentWidget())
 
     def _fade_in(self, widget, duration: int = 220) -> None:
@@ -2321,7 +2588,7 @@ class MainWindow(QWidget):
         lay.setSpacing(12)
 
         card = Card()
-        card.setMinimumHeight(220)
+        card.setMinimumHeight(330)
         card_lay = QVBoxLayout(card)
         card_lay.setContentsMargins(18, 18, 18, 18)
 
@@ -2329,7 +2596,7 @@ class MainWindow(QWidget):
         self.drop.setObjectName("DropZone")
         self.drop.setAcceptDrops(True)
         self.drop.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.drop.setMinimumHeight(150)
+        self.drop.setMinimumHeight(220)
         drop_lay = QVBoxLayout(self.drop)
         drop_lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         drop_lay.setSpacing(6)
@@ -2348,6 +2615,12 @@ class MainWindow(QWidget):
         self.choose_btn = QPushButton("选择文件")
         self.choose_btn.setObjectName("Primary")
         self.choose_btn.setFixedWidth(160)
+        self.choose_btn.setStyleSheet(
+            "QPushButton { background:#1F5C46; color:#FFFFFF; border:none;"
+            " border-radius:10px; padding:10px 26px; font-size:12px; font-weight:700; }"
+            "QPushButton:hover { background:#2A6F55; }"
+            "QPushButton:disabled { background:#A9C7B7; }"
+        )
         self.choose_btn.clicked.connect(self._pick_file)
 
         drop_lay.addWidget(icon)
@@ -2396,6 +2669,15 @@ class MainWindow(QWidget):
         self.file_chip.setVisible(False)
         card_lay.addWidget(self.file_chip)
 
+        self.problem_input = ResizableTextEdit()
+        self.problem_input.setPlaceholderText("也可以直接把题目文字粘贴到这里（支持 LaTeX）")
+        self.problem_input.setStyleSheet(
+            "QPlainTextEdit { background:#FBFDFC; border:1px solid #D9E8DE;"
+            " border-radius:10px; padding:8px; }"
+        )
+        self.problem_input.textChanged.connect(self._on_problem_text_changed)
+        card_lay.addWidget(self.problem_input)
+
         log_card = self._log_card()
         task_card = self._tasks_card()
 
@@ -2406,46 +2688,50 @@ class MainWindow(QWidget):
         bottom.addWidget(task_card)
         bottom.setSizes([640, 460])
 
-        split = QSplitter(Qt.Orientation.Vertical)
-        split.setChildrenCollapsible(False)
-        split.setHandleWidth(6)
-        split.addWidget(card)
-        split.addWidget(bottom)
-        split.setSizes([300, 420])
-        split.setStretchFactor(0, 0)
-        split.setStretchFactor(1, 1)
-
-        lay.addWidget(split, 1)
+        bottom.setMinimumHeight(145)
+        card.setMinimumHeight(330)
+        lay.addWidget(card)
+        lay.addWidget(bottom, 1)
+        page.setMinimumHeight(330 + 12 + 145 + 4)
+        self._draw_card = card
+        self._draw_page = page
+        self._draw_bottom = bottom
+        self._draw_log_card = log_card
+        self.problem_input.height_changed.connect(self._on_problem_input_resized)
+        self.logbox.height_changed.connect(self._on_logbox_resized)
         return page
 
-        def on_press() -> None:
-            state["base"] = splitter.sizes()
+    def _refresh_draw_min_height(self) -> None:
+        if not hasattr(self, "_draw_page") or not hasattr(self, "_draw_card"):
+            return
+        bottom_min = getattr(self, "_draw_bottom", None)
+        bottom_h = bottom_min.minimumHeight() if bottom_min is not None else 145
+        self._draw_page.setMinimumHeight(self._draw_card.minimumHeight() + 12 + bottom_h + 4)
 
-        def on_drag(dx: int, dy: int) -> None:
-            base = state["base"]
-            if not base or len(base) < 2:
-                return
-            delta = dy if axis == "v" else dx
-            if invert:
-                delta = -delta
-            total = sum(base)
-            first = max(150, min(base[0] + delta, total - 200))
-            splitter.setSizes([first, total - first])
+    def _on_problem_input_resized(self, height: int) -> None:
+        if not hasattr(self, "_draw_card") or not hasattr(self, "_draw_page"):
+            return
+        self._draw_card.setMinimumHeight(max(330, 262 + int(height)))
+        self._refresh_draw_min_height()
 
-        grip.pressed.connect(on_press)
-        grip.dragged.connect(on_drag)
+    def _on_logbox_resized(self, height: int) -> None:
+        if not hasattr(self, "_draw_log_card") or not hasattr(self, "_draw_bottom"):
+            return
+        card_h = max(145, 61 + int(height))
+        self._draw_log_card.setMinimumHeight(card_h)
+        self._draw_bottom.setMinimumHeight(card_h)
+        self._refresh_draw_min_height()
 
     def _log_card(self) -> QWidget:
         card = Card()
         lay = QVBoxLayout(card)
-        lay.setContentsMargins(16, 12, 16, 14)
+        lay.setContentsMargins(18, 12, 18, 20)
         title = QLabel("日志查看")
         title.setObjectName("Section")
         lay.addWidget(title)
-        self.logbox = QPlainTextEdit()
+        self.logbox = ResizableTextEdit(min_height=84, max_height=360, fixed_init=False)
         self.logbox.setObjectName("Log")
         self.logbox.setReadOnly(True)
-        self.logbox.setMinimumHeight(80)
         lay.addWidget(self.logbox, 1)
         return card
 
@@ -2465,14 +2751,15 @@ class MainWindow(QWidget):
 
         self.task_area = QScrollArea()
         self.task_area.setWidgetResizable(True)
-        self.task_area.setStyleSheet("background: transparent;")
-        self.task_area.viewport().setStyleSheet("background: transparent;")
+        self.task_area.viewport().setObjectName("ScrollViewport")
         holder = QWidget()
+        holder.setObjectName("TaskHolder")
         self.task_layout = QVBoxLayout(holder)
         self.task_layout.setContentsMargins(0, 4, 0, 0)
         self.task_layout.setSpacing(8)
         self.task_layout.addStretch(1)
         self.task_area.setWidget(holder)
+        holder.setAutoFillBackground(False)
         lay.addWidget(self.task_area, 1)
         empty = QLabel("还没有完成的题目")
         empty.setObjectName("Hint")
@@ -2483,14 +2770,16 @@ class MainWindow(QWidget):
 
     # ---------- 页面：模型预设
 
-    def _scroll_page(self, inner: QWidget) -> QWidget:
+    def _scroll_page(self, inner: QWidget, flat_cards: bool = True, framed: bool = True) -> QWidget:
         page = QWidget()
         outer = QVBoxLayout(page)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
         sheet = QFrame()
-        sheet.setObjectName("Sheet")
+        sheet.setObjectName("Sheet" if framed else "ScrollSheet")
+        if flat_cards:
+            sheet.setProperty("flatCards", True)
         sheet_lay = QVBoxLayout(sheet)
         sheet_lay.setContentsMargins(0, 0, 0, 0)
         sheet_lay.setSpacing(0)
@@ -2500,15 +2789,18 @@ class MainWindow(QWidget):
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        scroll.setStyleSheet("background: transparent;")
-        scroll.viewport().setStyleSheet("background: transparent;")
+        scroll.viewport().setObjectName("ScrollViewport")
         holder = QWidget()
+        holder.setObjectName("ScrollHolder")
         lay = QVBoxLayout(holder)
         lay.setContentsMargins(0, 0, 0, 14)
         lay.setSpacing(0)
-        inner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        inner.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         lay.addWidget(inner, 1)
         scroll.setWidget(holder)
+        holder.setAutoFillBackground(False)
+        page._scroll_area = scroll
+        QTimer.singleShot(0, lambda s=scroll: s.verticalScrollBar().setValue(0))
         sheet_lay.addWidget(scroll)
         outer.addWidget(sheet)
         return page
@@ -4176,9 +4468,20 @@ class MainWindow(QWidget):
 
     def _set_file(self, path: str) -> None:
         self.current_file = path
+        self._setting_problem_text = True
+        self.problem_input.clear()
+        self._setting_problem_text = False
         self.file_chip.setText(f"已选择：{path}")
         self.file_chip.setVisible(True)
         self._switch(0)
+
+    def _on_problem_text_changed(self) -> None:
+        if self._setting_problem_text:
+            return
+        text = self.problem_input.toPlainText().strip()
+        if text and self.current_file:
+            self.current_file = ""
+            self.file_chip.setVisible(False)
 
     def _log(self, text: str) -> None:
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -4186,32 +4489,8 @@ class MainWindow(QWidget):
 
     log = _log
 
-    def _start(self) -> None:
-        if self.worker and self.worker.isRunning():
-            return
-        if not self.current_file:
-            self.toast.show_message("请先选择题目", "支持图片 / Word / 文本", 2.5)
-            return
-        cfg = self._collect()
-        self.cfg = cfg
-        save_config(cfg)
-
-        outroot = cfg["other"]["outdir"] or os.path.abspath("out")
-        stem = os.path.splitext(os.path.basename(self.current_file))[0]
-        outdir = os.path.join(outroot, stem)
-        os.makedirs(outdir, exist_ok=True)
-
-        model = cfg["model"]
-        if model["mode"] == "local":
-            key = "local"
-            base = model["local_base"] or model["local_addr"]
-            name = model["name"] or "local"
-        else:
-            key = model["api_key"] or os.environ.get(model["key_env"], "")
-            base = model["base_url"]
-            name = model["model"]
-
-        options = {
+    def _draw_options(self, cfg: dict) -> dict:
+        return {
             "main_color": cfg["draw"]["main"],
             "aux_color": cfg["draw"]["aux"],
             "aux_dashed": cfg["draw"]["aux_style"] == "虚线",
@@ -4237,6 +4516,38 @@ class MainWindow(QWidget):
             "section_shape": cfg["draw"].get("section_shape", True),
         }
 
+    def _start(self) -> None:
+        if self.worker and self.worker.isRunning():
+            return
+        manual_text = self.problem_input.toPlainText().strip()
+        if not self.current_file and not manual_text:
+            self.toast.show_message("请先选择题目或输入文字", "支持图片 / Word / 文本 / 直接粘贴", 2.5)
+            return
+        cfg = self._collect()
+        self.cfg = cfg
+        save_config(cfg)
+
+        outroot = cfg["other"]["outdir"] or os.path.abspath("out")
+        if self.current_file:
+            stem = os.path.splitext(os.path.basename(self.current_file))[0]
+        else:
+            stem = datetime.now().strftime("text_%Y%m%d_%H%M%S")
+        outdir = os.path.join(outroot, stem)
+        os.makedirs(outdir, exist_ok=True)
+
+        model = cfg["model"]
+        if model["mode"] == "local":
+            key = "local"
+            base = model["local_base"] or model["local_addr"]
+            name = model["name"] or "local"
+        else:
+            key = model["api_key"] or os.environ.get(model["key_env"], "")
+            base = model["base_url"]
+            name = model["model"]
+
+        options = self._draw_options(cfg)
+        self._active_options = options
+
         kwargs = dict(
             image=None,
             text=None,
@@ -4252,12 +4563,18 @@ class MainWindow(QWidget):
         )
         if self.current_file.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".webp")):
             kwargs["image"] = self.current_file
-        else:
+            if manual_text:
+                kwargs["text"] = manual_text
+        elif self.current_file:
             text = self._read_text(self.current_file)
+            if not text.strip():
+                text = manual_text
             if not text.strip():
                 self.toast.show_message("读不到题目", "这个文件里没有文字", 2.5)
                 return
             kwargs["text"] = text
+        else:
+            kwargs["text"] = manual_text
 
         self.start_btn.setEnabled(False)
         self.start_btn.setText("绘制中…")
@@ -4277,6 +4594,9 @@ class MainWindow(QWidget):
         return docx_text.read_text(path)
 
     def _on_done(self, result: dict) -> None:
+        active = getattr(self, "_active_options", None)
+        if active:
+            result["options"] = dict(active)
         self.busy.setVisible(False)
         self.start_btn.setEnabled(True)
         self.start_btn.setText("开始绘制")
@@ -4338,6 +4658,150 @@ class MainWindow(QWidget):
         symbol = "$" if p.get("currency") == "USD" else "¥"
         return f"{symbol}{(inp * pin + out * pout) / 1e6:.4f}"
 
+    def _edit_plan(self, result: dict) -> None:
+        paths = result.get("paths") or {}
+        plan_path = paths.get("plan")
+        if not plan_path or not os.path.exists(plan_path):
+            self.toast.show_message("没有方案文件", "这个任务没有可编辑的 plan.json", 3.0)
+            return
+        try:
+            with open(plan_path, encoding="utf-8-sig") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            self.toast.show_message("读取方案失败", str(exc)[:60], 3.5)
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("编辑作图方案")
+        dialog.resize(820, 660)
+        lay = QVBoxLayout(dialog)
+        tip = QLabel("直接修改下面的 JSON，点击「校验并重新生成」会重新计算坐标并覆盖该任务的输出文件。")
+        tip.setObjectName("Hint")
+        tip.setWordWrap(True)
+        lay.addWidget(tip)
+
+        editor = QPlainTextEdit()
+        editor.setPlainText(raw)
+        editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        mono = QFont("Consolas")
+        mono.setStyleHint(QFont.StyleHint.Monospace)
+        editor.setFont(mono)
+        lay.addWidget(editor, 1)
+
+        status = QLabel("")
+        status.setWordWrap(True)
+        lay.addWidget(status)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cancel_btn = QPushButton("取消")
+        cancel_btn.setObjectName("Ghost")
+        cancel_btn.clicked.connect(dialog.reject)
+        row.addWidget(cancel_btn)
+        apply_btn = QPushButton("校验并重新生成")
+        apply_btn.setObjectName("Primary")
+        row.addWidget(apply_btn)
+        lay.addLayout(row)
+
+        def set_status(text: str, error: bool = False) -> None:
+            status.setText(text)
+            status.setStyleSheet("color:#B3261E;" if error else "color:#1F5C46;")
+
+        def apply_changes() -> None:
+            try:
+                plan = json.loads(editor.toPlainText())
+            except ValueError as exc:
+                set_status("JSON 解析失败：" + str(exc), True)
+                return
+            if not isinstance(plan, dict):
+                set_status("方案必须是 JSON 对象", True)
+                return
+            outdir = os.path.dirname(plan_path)
+            stem = result.get("stem") or os.path.splitext(os.path.basename(plan_path))[0]
+            meta = dict(result.get("meta") or {})
+            model = str(meta.get("model") or "?")
+            if "手动修正" not in model:
+                meta["model"] = model + "（手动修正）"
+            opts = result.get("options") or self._draw_options(self._collect())
+            try:
+                fresh = pipeline.render_plan(
+                    plan,
+                    outdir,
+                    stem,
+                    options=opts,
+                    text=result.get("text") or "",
+                    meta=meta,
+                )
+            except PlanValidationError as exc:
+                set_status("方案校验失败：" + str(exc), True)
+                return
+            except Exception as exc:
+                set_status("重新生成失败：" + str(exc), True)
+                return
+            result.update(fresh)
+            result["options"] = opts
+            self.log("方案已手动修正并重新生成：" + stem)
+            dialog.accept()
+            self.toast.show_message("方案已更新", "输出文件已重新生成", 3.0)
+            self._show_preview(result)
+
+        apply_btn.clicked.connect(apply_changes)
+        dialog.exec()
+
+    def _show_preview(self, result: dict) -> None:
+        paths = result.get("paths") or {}
+        preview = paths.get("preview")
+        dialog = QDialog(self)
+        dialog.setWindowTitle("绘图结果预览")
+        dialog.resize(900, 720)
+        lay = QVBoxLayout(dialog)
+        if preview and os.path.exists(preview):
+            label = QLabel()
+            label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            pix = QPixmap(preview)
+            if not pix.isNull():
+                label.setPixmap(
+                    pix.scaled(
+                        860,
+                        500,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+            lay.addWidget(label)
+        else:
+            lay.addWidget(QLabel("没有预览图片"))
+
+        info = QPlainTextEdit()
+        info.setReadOnly(True)
+        report = paths.get("report")
+        if report and os.path.exists(report):
+            try:
+                with open(report, encoding="utf-8") as fh:
+                    info.setPlainText(fh.read())
+            except OSError:
+                info.setPlainText(report)
+        else:
+            info.setPlainText(result.get("text") or result.get("stem") or "")
+        lay.addWidget(info, 1)
+
+        row = QHBoxLayout()
+        if paths.get("html") and os.path.exists(paths["html"]):
+            open_btn = QPushButton("打开图形")
+            open_btn.clicked.connect(lambda: os.startfile(paths["html"]))  # type: ignore[attr-defined]
+            row.addWidget(open_btn)
+        folder = os.path.dirname(preview or paths.get("html") or "")
+        if folder and os.path.isdir(folder):
+            folder_btn = QPushButton("打开目录")
+            folder_btn.clicked.connect(lambda: os.startfile(folder))  # type: ignore[attr-defined]
+            row.addWidget(folder_btn)
+        row.addStretch(1)
+        close_btn = QPushButton("关闭")
+        close_btn.clicked.connect(dialog.accept)
+        row.addWidget(close_btn)
+        lay.addLayout(row)
+        dialog.exec()
+
     def _add_task(self, result: dict, elapsed: float, tokens: int, cost: str) -> None:
         self.empty_label.setVisible(False)
         card = QFrame()
@@ -4377,8 +4841,26 @@ class MainWindow(QWidget):
             or paths.get("preview")
             or path
         )
+        compact_btn = (
+            f"QPushButton {{ background:#FFFFFF; border:1px solid {VERSE['border']}; border-radius:8px;"
+            f" padding:6px 9px; color:{VERSE['ink']}; font-size:12px; }}"
+            "QPushButton:hover { background:#F2FAF5; }"
+        )
+        edit_btn = QPushButton("编辑方案")
+        edit_btn.setObjectName("Ghost")
+        edit_btn.setStyleSheet(compact_btn)
+        edit_btn.clicked.connect(lambda _=False, r=result: self._edit_plan(r))
+        btns.addWidget(edit_btn)
+
+        preview_btn = QPushButton("预览")
+        preview_btn.setObjectName("Ghost")
+        preview_btn.setStyleSheet(compact_btn)
+        preview_btn.clicked.connect(lambda _=False, r=result: self._show_preview(r))
+        btns.addWidget(preview_btn)
+
         open_btn = QPushButton("打开图形" if figure else "打开预览")
         open_btn.setObjectName("Ghost")
+        open_btn.setStyleSheet(compact_btn)
         target = figure or path
 
         def _open_target() -> None:
@@ -4393,6 +4875,7 @@ class MainWindow(QWidget):
         open_btn.clicked.connect(_open_target)
         folder_btn = QPushButton("打开目录")
         folder_btn.setObjectName("Ghost")
+        folder_btn.setStyleSheet(compact_btn)
 
         def _open_folder() -> None:
             folder = os.path.dirname(target or path)

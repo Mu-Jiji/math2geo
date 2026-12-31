@@ -14,6 +14,7 @@ from . import ai as ai_mod
 from . import plan as plan_mod, render_ggb, render_sketchpad
 from .model import Scene, fmt
 from .preview import render as render_preview
+from .validate import PlanValidationError, validate_plan, validate_scene
 
 _3D_HINTS = (
     "立体", "空间", "棱锥", "棱柱", "正方体", "长方体", "圆锥", "圆柱",
@@ -59,28 +60,88 @@ def run(
         opts.update({k: v for k, v in options.items() if v is not None})
 
     t0 = time.time()
-    plan, meta = _get_plan(
-        image=image,
-        text=text,
-        plan_file=plan_file,
-        ai=ai,
-        ai_key=ai_key,
-        ai_base=ai_base,
-        ai_model=ai_model,
-        ai_timeout=ai_timeout,
-        ai_max_tokens=ai_max_tokens,
-        ai_temperature=ai_temperature,
-        options=opts,
-        log=log,
-    )
-    t_ai = time.time() - t0
 
+    def _request_plan(extra_instruction: str = "", budget=None):
+        return _get_plan(
+            image=image,
+            text=text,
+            plan_file=plan_file,
+            ai=ai,
+            ai_key=ai_key,
+            ai_base=ai_base,
+            ai_model=ai_model,
+            ai_timeout=ai_timeout,
+            ai_max_tokens=budget,
+            ai_temperature=ai_temperature,
+            options=opts,
+            log=log,
+            extra_instruction=extra_instruction,
+        )
+
+    plan, meta = _request_plan()
     if not isinstance(plan, dict):
         raise ai_mod.AIError("模型返回的作图方案不是 JSON 对象")
     scene = plan_mod.build_scene(plan, problem_text=text or "")
-    if not scene.points and not scene.funcs:
-        raise ai_mod.AIError("模型没有给出可画的图形")
+    try:
+        validate_plan(plan, str(opts.get("dimension") or "2D"))
+        validate_scene(scene)
+    except PlanValidationError as first_validation_error:
+        if plan_file:
+            raise ai_mod.AIError("作图方案校验失败：" + str(first_validation_error)) from first_validation_error
+        log("方案校验失败，扩大输出预算重试：" + str(first_validation_error))
+        plan, meta = _request_plan(
+            extra_instruction=(
+                "上一次方案校验失败：" + str(first_validation_error) +
+                "。请重新读题，确保所有点坐标互不重合、线段长度不为 0，"
+                "并画出题目中的曲线、圆、线段或辅助对象。只输出合法 JSON。"
+            ),
+            budget=min(32000, (int(ai_max_tokens or 4000) * 2)),
+        )
+        if not isinstance(plan, dict):
+            raise ai_mod.AIError("模型返回的作图方案不是 JSON 对象")
+        scene = plan_mod.build_scene(plan, problem_text=text or "")
+        try:
+            validate_plan(plan, str(opts.get("dimension") or "2D"))
+            validate_scene(scene)
+        except PlanValidationError as exc:
+            raise ai_mod.AIError("作图方案校验失败：" + str(exc)) from exc
+
+    t_ai = time.time() - t0
     t_solve = time.time() - t0 - t_ai
+
+    result = render_plan(
+        plan,
+        outdir,
+        stem,
+        options=opts,
+        image=image,
+        text=text,
+        meta=meta,
+        preview=preview,
+    )
+    result["timing"] = {"ai": t_ai, "solve": t_solve}
+    return result
+
+
+def render_plan(
+    plan: dict,
+    outdir: str,
+    stem: str,
+    options: dict | None = None,
+    image: str | None = None,
+    text: str | None = None,
+    meta: dict | None = None,
+    preview: bool = True,
+) -> dict:
+    """按已有作图方案重新计算并渲染全部输出（不调用模型）。"""
+    opts = dict(DEFAULT_OPTIONS)
+    if options:
+        opts.update({k: v for k, v in options.items() if v is not None})
+    meta = dict(meta or {})
+    scene = plan_mod.build_scene(plan, problem_text=text or "")
+    validate_plan(plan, str(opts.get("dimension") or "2D"))
+    validate_scene(scene)
+    os.makedirs(outdir, exist_ok=True)
 
     paths: dict[str, str] = {}
 
@@ -116,7 +177,6 @@ def run(
         "scene": scene,
         "paths": paths,
         "warnings": scene.warnings,
-        "timing": {"ai": t_ai, "solve": t_solve},
         "stem": stem,
         "meta": meta,
     }
@@ -154,7 +214,7 @@ def _instructions(opts: dict) -> str:
 
 
 def _get_plan(image, text, plan_file, ai, ai_key, ai_base, ai_model, ai_timeout,
-              ai_max_tokens, ai_temperature, options, log):
+              ai_max_tokens, ai_temperature, options, log, extra_instruction: str = ""):
     if plan_file:
         try:
             with open(plan_file, encoding="utf-8-sig") as fh:
@@ -195,7 +255,7 @@ def _get_plan(image, text, plan_file, ai, ai_key, ai_base, ai_model, ai_timeout,
         text=text,
         ocr_text=None,
         cfg=cfg,
-        instructions=_instructions(options),
+        instructions=_instructions(options) + (("\n\n" + extra_instruction) if extra_instruction else ""),
         prompt=(options.get("prompt") or None),
         dimension=str(options.get("dimension") or "2D"),
         log=log,

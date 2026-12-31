@@ -181,6 +181,16 @@ def test_pipeline() -> None:
     for key in ("preview", "html", "dynamic", "static", "sketchpad", "report", "plan", "scene"):
         check(f"产物 {key}", key in res["paths"] and os.path.exists(res["paths"][key]))
 
+    edited = dict(T4_PLAN)
+    edited["answer"] = "手动修正后的答案"
+    res2 = pipeline.render_plan(edited, os.path.join(tmp, "edited"), "t2", meta={"model": "manual"}, preview=True)
+    check("重渲染产物 preview", "preview" in res2["paths"] and os.path.exists(res2["paths"]["preview"]))
+    check("重渲染更新场景", res2["scene"].meta.get("answer") == "手动修正后的答案")
+    with open(res2["paths"]["plan"], encoding="utf-8") as fh:
+        check("重渲染写回 plan", json.load(fh).get("answer") == "手动修正后的答案")
+    with open(res2["paths"]["report"], encoding="utf-8") as fh:
+        check("重渲染写回 report", "手动修正后的答案" in fh.read())
+
 
 def test_gui() -> None:
     print("[图形界面]")
@@ -201,6 +211,21 @@ def test_gui() -> None:
     app = QApplication.instance() or QApplication([])
     win = MainWindow()
     check("五个页面", win.stack.count() == 5)
+    check("题目文字输入", hasattr(win, "problem_input"))
+    check("输入框右下角拖拽手柄", hasattr(win.problem_input, "resize_grip"))
+    check("日志框拖拽手柄", hasattr(win.logbox, "resize_grip"))
+    check("方案编辑入口", hasattr(win, "_edit_plan") and hasattr(win, "_draw_options"))
+    check("检查更新按钮", hasattr(win, "check_btn") and win.check_btn.text() == "检查更新")
+    from PySide6.QtWidgets import QFrame
+
+    draw_sheet = win.stack.widget(0).findChild(QFrame, "ScrollSheet")
+    check("主界面卡片独立不套大白框", draw_sheet is not None and not bool(draw_sheet.property("flatCards")))
+    win._on_problem_input_resized(128)
+    check(
+        "输入框拖高后卡片跟随",
+        win._draw_card.minimumHeight() == 390 and win._draw_page.minimumHeight() == 551,
+    )
+    win._on_problem_input_resized(68)
     check("主题主色", win.cfg["draw"]["main"].upper() == "#1F5C46")
     check("默认云端", win.cfg["model"]["mode"] == "cloud")
 
@@ -238,6 +263,79 @@ def test_gui() -> None:
     win.close()
 
 
+def test_validation() -> None:
+    print("[plan validation]")
+    from math2geo.validate import PlanValidationError, validate_plan
+
+    bad = {
+        "problem_text": "bad",
+        "points": [{"label": "A", "x": 1, "y": 2}, {"label": "B", "x": 1, "y": 2}],
+        "segments": [{"a": "A", "b": "B"}],
+    }
+    try:
+        validate_plan(bad)
+        check("reject duplicate points", False)
+    except PlanValidationError:
+        check("reject duplicate points", True)
+
+    good = dict(T4_PLAN)
+    try:
+        validate_plan(good)
+        check("accept normal plan", True)
+    except PlanValidationError as exc:
+        check("accept normal plan", False, str(exc))
+
+
+def test_update() -> None:
+    print("[更新检查]")
+    import math2geo
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    vpath = os.path.join(root, "VERSION")
+    wpath = os.path.join(root, "WHAT'SNEW")
+    check("VERSION 文件存在", os.path.exists(vpath))
+    check("WHAT'SNEW 文件存在", os.path.exists(wpath))
+    if os.path.exists(vpath):
+        with open(vpath, encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh.read().splitlines() if ln.strip()]
+        check("VERSION 第一行是当前版本", bool(lines) and lines[0] == math2geo.__version__, str(lines[:1]))
+        check("VERSION 包含仓库链接", any("github.com/Mu-Jiji/math2geo" in ln for ln in lines))
+
+    try:
+        from math2geo import gui as gui_mod
+    except Exception as exc:  # noqa: BLE001
+        check("PySide6 未安装（跳过更新检查测试）", True)
+        return
+
+    check("版本比较 有更新", gui_mod.compare_versions("261231_beta", "261109_beta") > 0)
+    check("版本比较 相同", gui_mod.compare_versions("261109_beta", "261109_beta") == 0)
+    check("版本比较 旧版本", gui_mod.compare_versions("261109_beta", "261231_beta") < 0)
+    check("版本比较 语义版本", gui_mod.compare_versions("v2.0.0", "1.9.9") > 0)
+
+    fake = {
+        "VERSION": "261231_beta\nhttps://github.com/Mu-Jiji/math2geo\n",
+        "WHAT%27SNEW": "new notes",
+    }
+
+    def fetch(url: str) -> str:
+        for key, val in fake.items():
+            if url.endswith("/" + key):
+                return val
+        raise OSError("404: " + url)
+
+    info = gui_mod.fetch_update_info(fetch=fetch, bases=("https://example.invalid/math2geo/main",))
+    check("拉取远端版本与说明", info["version"] == "261231_beta" and info["whatsnew"] == "new notes")
+
+    def broken(url: str) -> str:
+        raise OSError("offline")
+
+    try:
+        gui_mod.fetch_update_info(fetch=broken, bases=("https://example.invalid/a", "https://example.invalid/b"))
+        check("网络失败报错", False)
+    except RuntimeError:
+        check("网络失败报错", True)
+
+
 def main() -> int:
     test_construct()
     test_plan()
@@ -245,6 +343,8 @@ def main() -> int:
     test_to_plain()
     test_preview()
     test_pipeline()
+    test_validation()
+    test_update()
     test_gui()
 
     print()
